@@ -86,6 +86,31 @@ interface DeviceCommandPayload {
   trans: string;
 }
 
+/** A lock command waiting for connection, publish, and device acknowledgement. */
+interface PendingLockCommand {
+  deviceSN: string;
+  deviceModel: string;
+  adminUserId: string;
+  shortUserId: string;
+  nickName: string;
+  channel: number;
+  sequence: number;
+  lock: boolean;
+  attempts: number;
+  deadline: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  publishInFlight: boolean;
+  awaitingAck: boolean;
+  resolve: (success: boolean) => void;
+}
+
+/** How long to keep retrying a lock command before giving up. */
+const LOCK_COMMAND_TIMEOUT_MS = 30000;
+/** Delay between attempts while disconnected or after a publish error. */
+const LOCK_COMMAND_RETRY_MS = 1000;
+/** How long to wait for a command response / matching lock state after publishing. */
+const LOCK_COMMAND_ACK_TIMEOUT_MS = 4000;
+
 /**
  * Manages BLE-over-MQTT communication with Eufy security locks.
  *
@@ -108,9 +133,12 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
   private readonly openudid: string;
   private readonly country: string;
 
-  private subscribedLocks: Set<string> = new Set();
+  /** Maps subscribed device serial number to device model. */
+  private subscribedLocks = new Map<string, string>();
   /** Maps device serial number to device model for locks awaiting MQTT subscription. */
   private pendingLockSubscriptions = new Map<string, string>();
+  /** Latest unacknowledged lock command per device, retried until ack/state change. */
+  private pendingLockCommands = new Map<string, PendingLockCommand>();
   private msgSeq: number = 1;
 
   /**
@@ -190,11 +218,25 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
         this.subscribeToLockTopics(deviceSN, deviceModel);
       }
       this.pendingLockSubscriptions.clear();
+
+      // Flush any lock commands queued while disconnected right away
+      // instead of waiting for their retry timers.
+      for (const pending of this.pendingLockCommands.values()) {
+        if (!pending.publishInFlight && !pending.awaitingAck) {
+          this.scheduleLockCommandAttempt(pending, 0);
+        }
+      }
     });
 
     this.client.on("close", () => {
       this.connectionState = ConnectionState.DISCONNECTED;
       rootMQTTLogger.info("SecurityMQTT connection closed");
+      // Re-subscribe explicitly on the next connect rather than relying
+      // solely on mqtt.js auto-resubscribe.
+      for (const [deviceSN, deviceModel] of this.subscribedLocks) {
+        this.pendingLockSubscriptions.set(deviceSN, deviceModel);
+      }
+      this.subscribedLocks.clear();
       this.emit("close");
     });
 
@@ -220,8 +262,14 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
   /**
    * Sends a lock or unlock command to a device via the security MQTT broker.
    *
-   * Builds a BLE command frame using the shared smart lock command builder, wraps it
-   * in the security MQTT envelope, and publishes to the device's request topic.
+   * The broker connection can drop and reconnect every second or so; a
+   * command issued during a disconnected window used to be discarded,
+   * forcing the user to tap repeatedly until a tap landed while connected.
+   * Instead the command is queued per device (a newer command for the same
+   * lock supersedes an unacknowledged older one) and retried until the
+   * device acknowledges it or reports the desired lock state, or until
+   * {@link LOCK_COMMAND_TIMEOUT_MS} elapses. Retries reuse the same BLE
+   * sequence number, so a retry of a command that did arrive is idempotent.
    *
    * @param deviceSN - Serial number of the target lock device.
    * @param deviceModel - Model identifier used in the MQTT topic (e.g. "T85D0").
@@ -231,7 +279,7 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
    * @param channel - BLE channel number.
    * @param sequence - Lock command sequence number.
    * @param lock - true to lock, false to unlock.
-   * @returns true if the command was published successfully, false otherwise.
+   * @returns true once acknowledged / desired state reported, false on timeout.
    */
   public lockDevice(
     deviceSN: string,
@@ -243,46 +291,141 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
     sequence: number,
     lock: boolean
   ): Promise<boolean> {
+    const existing = this.pendingLockCommands.get(deviceSN);
+    if (existing) {
+      rootMQTTLogger.info("SecurityMQTT lock command superseded by newer command", { deviceSN });
+      this.completeLockCommand(existing, false);
+    }
     return new Promise((resolve) => {
-      if (!this.client || this.connectionState !== ConnectionState.CONNECTED) {
-        rootMQTTLogger.error("SecurityMQTT not connected, cannot send lock command");
-        resolve(false);
-        return;
-      }
-
-      const command = getSmartLockP2PCommand(
+      const pending: PendingLockCommand = {
         deviceSN,
+        deviceModel,
         adminUserId,
-        SmartLockCommand.ON_OFF_LOCK,
+        shortUserId,
+        nickName,
         channel,
         sequence,
-        Lock.encodeCmdSmartLockUnlock(adminUserId, lock, nickName, shortUserId),
+        lock,
+        attempts: 0,
+        deadline: Date.now() + LOCK_COMMAND_TIMEOUT_MS,
+        timer: null,
+        publishInFlight: false,
+        awaitingAck: false,
+        resolve,
+      };
+      this.pendingLockCommands.set(deviceSN, pending);
+      if (this.connectionState !== ConnectionState.CONNECTED) {
+        rootMQTTLogger.info("SecurityMQTT not connected, queueing lock command", { deviceSN, lock });
+      }
+      this.scheduleLockCommandAttempt(pending, 0);
+    });
+  }
+
+  private scheduleLockCommandAttempt(pending: PendingLockCommand, delayMs: number): void {
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    pending.timer = setTimeout(() => {
+      pending.timer = null;
+      this.attemptLockCommand(pending);
+    }, delayMs);
+  }
+
+  private attemptLockCommand(pending: PendingLockCommand): void {
+    if (this.pendingLockCommands.get(pending.deviceSN) !== pending || pending.publishInFlight) {
+      return;
+    }
+    if (Date.now() >= pending.deadline) {
+      rootMQTTLogger.error("SecurityMQTT lock command timed out", {
+        deviceSN: pending.deviceSN,
+        lock: pending.lock,
+        attempts: pending.attempts,
+      });
+      this.completeLockCommand(pending, false);
+      return;
+    }
+    if (!this.client || this.connectionState !== ConnectionState.CONNECTED) {
+      this.scheduleLockCommandAttempt(pending, LOCK_COMMAND_RETRY_MS);
+      return;
+    }
+
+    pending.awaitingAck = false;
+    pending.attempts++;
+    try {
+      const command = getSmartLockP2PCommand(
+        pending.deviceSN,
+        pending.adminUserId,
+        SmartLockCommand.ON_OFF_LOCK,
+        pending.channel,
+        pending.sequence,
+        Lock.encodeCmdSmartLockUnlock(pending.adminUserId, pending.lock, pending.nickName, pending.shortUserId),
         SmartLockFunctionType.TYPE_2
       );
-
       const transPayload: SmartLockP2PCommandPayloadType = JSON.parse(command.payload.value);
-      const message = this.buildCommandMessage(deviceSN, transPayload);
-
-      const topic = this.getMqttTopic(deviceModel, deviceSN, "req");
+      const message = this.buildCommandMessage(pending.deviceSN, transPayload);
+      const topic = this.getMqttTopic(pending.deviceModel, pending.deviceSN, "req");
       rootMQTTLogger.debug("SecurityMQTT publishing lock command", {
         topic: topic,
-        deviceSN: deviceSN,
-        lock: lock,
+        deviceSN: pending.deviceSN,
+        lock: pending.lock,
+        attempt: pending.attempts,
       });
 
+      pending.publishInFlight = true;
       this.client.publish(topic, JSON.stringify(message), { qos: 1 }, (err) => {
+        pending.publishInFlight = false;
+        if (this.pendingLockCommands.get(pending.deviceSN) !== pending) {
+          return;
+        }
         if (err) {
-          rootMQTTLogger.error("SecurityMQTT publish failed", { error: getError(err) });
-          resolve(false);
+          rootMQTTLogger.error("SecurityMQTT publish failed, will retry", { error: getError(err) });
+          this.scheduleLockCommandAttempt(pending, LOCK_COMMAND_RETRY_MS);
         } else {
-          rootMQTTLogger.info("SecurityMQTT lock command published", {
-            deviceSN: deviceSN,
-            lock: lock,
+          rootMQTTLogger.info("SecurityMQTT lock command published, awaiting ack", {
+            deviceSN: pending.deviceSN,
+            lock: pending.lock,
+            attempt: pending.attempts,
           });
-          resolve(true);
+          pending.awaitingAck = true;
+          // No ack / matching state within the window: publish again.
+          this.scheduleLockCommandAttempt(pending, LOCK_COMMAND_ACK_TIMEOUT_MS);
         }
       });
+    } catch (err) {
+      pending.publishInFlight = false;
+      rootMQTTLogger.error("SecurityMQTT lock command build/publish threw, will retry", {
+        error: getError(ensureError(err)),
+      });
+      this.scheduleLockCommandAttempt(pending, LOCK_COMMAND_RETRY_MS);
+    }
+  }
+
+  private completeLockCommand(pending: PendingLockCommand, success: boolean): void {
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    if (this.pendingLockCommands.get(pending.deviceSN) === pending) {
+      this.pendingLockCommands.delete(pending.deviceSN);
+    }
+    pending.resolve(success);
+  }
+
+  /** Marks a queued command done when the device acks or reports the desired state. */
+  private acknowledgeLockCommand(deviceSN: string, lockedState?: boolean): void {
+    const pending = this.pendingLockCommands.get(deviceSN);
+    if (!pending) {
+      return;
+    }
+    if (lockedState !== undefined && lockedState !== pending.lock) {
+      return;
+    }
+    rootMQTTLogger.info("SecurityMQTT lock command acknowledged", {
+      deviceSN,
+      lock: pending.lock,
+      attempts: pending.attempts,
     });
+    this.completeLockCommand(pending, true);
   }
 
   public isConnected(): boolean {
@@ -290,6 +433,9 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
   }
 
   public close(): void {
+    for (const pending of [...this.pendingLockCommands.values()]) {
+      this.completeLockCommand(pending, false);
+    }
     if (this.client) {
       try {
         this.client.end(true);
@@ -399,25 +545,26 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
     return `cmd/eufy_security/${deviceModel}/${deviceSN}/${direction}`;
   }
 
-  /** Subscribes to request and response MQTT topics for a lock device. */
+  /** Subscribes to the response MQTT topic for a lock device. */
   private subscribeToLockTopics(deviceSN: string, deviceModel: string): void {
     if (!this.client || this.subscribedLocks.has(deviceSN)) {
       return;
     }
 
-    const topics = [this.getMqttTopic(deviceModel, deviceSN, "res"), this.getMqttTopic(deviceModel, deviceSN, "req")];
+    // Subscribe only to the response topic. The request topic is publish-only
+    // for us (handleMessage ignores it), and subscribing to it is suspected
+    // of getting the connection kicked by the broker's IoT policy, which
+    // showed up as a ~1s connect/disconnect cycle.
+    const topic = this.getMqttTopic(deviceModel, deviceSN, "res");
+    this.client.subscribe(topic, { qos: 1 }, (err) => {
+      if (err) {
+        rootMQTTLogger.error(`SecurityMQTT subscribe failed: ${topic}`, { error: getError(err) });
+      } else {
+        rootMQTTLogger.info(`SecurityMQTT subscribed: ${topic}`);
+      }
+    });
 
-    for (const topic of topics) {
-      this.client.subscribe(topic, { qos: 1 }, (err) => {
-        if (err) {
-          rootMQTTLogger.error(`SecurityMQTT subscribe failed: ${topic}`, { error: getError(err) });
-        } else {
-          rootMQTTLogger.info(`SecurityMQTT subscribed: ${topic}`);
-        }
-      });
-    }
-
-    this.subscribedLocks.add(deviceSN);
+    this.subscribedLocks.set(deviceSN, deviceModel);
   }
 
   /** Generates a random 32-character hex string for the MQTT message seed. */
@@ -528,6 +675,7 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
             battery: heartbeat.battery,
             rawStatus: heartbeat.rawLockStatus,
           });
+          this.acknowledgeLockCommand(deviceSN, heartbeat.locked);
           this.emit("lock status", deviceSN, heartbeat.locked, heartbeat.battery);
         }
       } else if (BleLockProtocol.isLockCommandResponse(frame)) {
@@ -535,6 +683,7 @@ export class SecurityMQTTService extends TypedEmitter<SecurityMQTTServiceEvents>
           deviceSN: deviceSN,
           commandCode: frame.commandCode,
         });
+        this.acknowledgeLockCommand(deviceSN);
         this.emit("command response", deviceSN, true);
       }
     } catch (err) {

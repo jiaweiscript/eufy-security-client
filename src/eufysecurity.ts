@@ -2903,10 +2903,12 @@ export class EufySecurity extends TypedEmitter<EufySecurityEvents> {
     sequence: number,
     lock: boolean
   ): void {
-    if (!this.securityMqttService || !this.securityMqttService.isConnected()) {
-      rootMainLogger.error("SecurityMQTT not connected, cannot send lock command", { deviceSN });
+    if (!this.securityMqttService) {
+      rootMainLogger.error("SecurityMQTT service unavailable, cannot send lock command", { deviceSN });
       return;
     }
+    // Note: do not drop the command when momentarily disconnected.
+    // lockDevice queues it and retries until ack / desired state.
     const device = this.devices[deviceSN];
     const deviceModel = device ? device.getModel() : deviceSN;
     this.securityMqttService

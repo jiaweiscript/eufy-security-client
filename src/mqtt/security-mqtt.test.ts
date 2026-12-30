@@ -192,4 +192,69 @@ describe("SecurityMQTTService", () => {
       expect(() => service.close()).not.toThrow();
     });
   });
+
+  describe("subscribeToLockTopics", () => {
+    it("subscribes only to the /res topic, not /req", () => {
+      const service = createService();
+      const subscribe = jest.fn((_topic: string, _opts: unknown, cb: (err: null) => void) => cb(null));
+      service.client = { subscribe };
+      service.subscribeToLockTopics("SN123", "T85D0");
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(subscribe.mock.calls[0][0]).toBe("cmd/eufy_security/T85D0/SN123/res");
+    });
+  });
+
+  describe("lockDevice queue/retry", () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    function mockConnected(service: any): jest.Mock {
+      const publish = jest.fn((_topic: string, _msg: string, _opts: unknown, cb: (err: null) => void) => cb(null));
+      service.client = { publish, subscribe: jest.fn() };
+      service.connectionState = "connected";
+      return publish;
+    }
+
+    it("queues while disconnected and publishes once connected", async () => {
+      const service = createService();
+      const result = service.lockDevice("SN123", "T85D0", "adminuserid123", "short", "nick", 0, 1, true);
+      jest.advanceTimersByTime(2000);
+      const publish = mockConnected(service);
+      jest.advanceTimersByTime(1000);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish.mock.calls[0][0]).toBe("cmd/eufy_security/T85D0/SN123/req");
+      service.acknowledgeLockCommand("SN123", true);
+      await expect(result).resolves.toBe(true);
+    });
+
+    it("republishes when no ack arrives, resolves on matching state", async () => {
+      const service = createService();
+      const publish = mockConnected(service);
+      const result = service.lockDevice("SN123", "T85D0", "adminuserid123", "short", "nick", 0, 1, false);
+      jest.advanceTimersByTime(0);
+      expect(publish).toHaveBeenCalledTimes(1);
+      // Heartbeat with the wrong (old) state must not complete the command.
+      service.acknowledgeLockCommand("SN123", true);
+      jest.advanceTimersByTime(4000);
+      expect(publish).toHaveBeenCalledTimes(2);
+      service.acknowledgeLockCommand("SN123", false);
+      await expect(result).resolves.toBe(true);
+    });
+
+    it("gives up after the timeout", async () => {
+      const service = createService();
+      const result = service.lockDevice("SN123", "T85D0", "adminuserid123", "short", "nick", 0, 1, true);
+      jest.advanceTimersByTime(31000);
+      await expect(result).resolves.toBe(false);
+    });
+
+    it("newer command supersedes an unacknowledged older one", async () => {
+      const service = createService();
+      const first = service.lockDevice("SN123", "T85D0", "adminuserid123", "short", "nick", 0, 1, true);
+      const second = service.lockDevice("SN123", "T85D0", "adminuserid123", "short", "nick", 0, 2, false);
+      await expect(first).resolves.toBe(false);
+      service.acknowledgeLockCommand("SN123", false);
+      await expect(second).resolves.toBe(true);
+    });
+  });
 });
